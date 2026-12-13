@@ -142,11 +142,10 @@ func (app *BaseApp) SyncRecordTableSchema(newCollection *Collection, oldCollecti
 		return txErr
 	}
 
-	// run optimize per the SQLite recommendations
-	// (https://www.sqlite.org/pragma.html#pragma_optimize)
-	_, optimizeErr := app.NonconcurrentDB().NewQuery("PRAGMA optimize").Execute()
+	// run optimize per the database recommendations
+	optimizeErr := app.Dialect().Optimize(app.NonconcurrentDB())
 	if optimizeErr != nil {
-		app.Logger().Warn("Failed to run PRAGMA optimize after record table sync", slog.String("error", optimizeErr.Error()))
+		app.Logger().Warn("Failed to run optimize after record table sync", slog.String("error", optimizeErr.Error()))
 	}
 
 	return nil
@@ -183,15 +182,7 @@ func normalizeSingleVsMultipleFieldChanges(app App, newCollection *Collection, o
 
 			// temporary drop all views to prevent reference errors during the columns renaming
 			// (this is used as an "alternative" to the writable_schema PRAGMA)
-			views := []struct {
-				Name string `db:"name"`
-				SQL  string `db:"sql"`
-			}{}
-			err := txApp.DB().Select("name", "sql").
-				From("sqlite_master").
-				AndWhere(dbx.NewExp("sql is not null")).
-				AndWhere(dbx.HashExp{"type": "view"}).
-				All(&views)
+			views, err := txApp.Dialect().Views(txApp.DB())
 			if err != nil {
 				return err
 			}
@@ -348,7 +339,12 @@ func createCollectionIndexes(app App, collection *Collection) error {
 				continue
 			}
 
-			if _, err := txApp.DB().NewQuery(parsed.Build()).Execute(); err != nil {
+			idxSQL := parsed.Build()
+			if txApp.Dialect().Name() == "postgres" {
+				idxSQL = strings.ReplaceAll(idxSQL, "`", "\"")
+			}
+
+			if _, err := txApp.DB().NewQuery(idxSQL).Execute(); err != nil {
 				errs[strconv.Itoa(i)] = validation.NewError(
 					"validation_invalid_index_expression",
 					fmt.Sprintf("Failed to create index %s - %v.", parsed.IndexName, err.Error()),

@@ -38,6 +38,9 @@ type App interface {
 	// If the application is not bootstrapped yet, fallbacks to slog.Default().
 	Logger() *slog.Logger
 
+	// Dialect returns the active database dialect (SQLite or Postgres).
+	Dialect() Dialect
+
 	// IsBootstrapped checks if the application was initialized
 	// (aka. whether Bootstrap() was called).
 	IsBootstrapped() bool

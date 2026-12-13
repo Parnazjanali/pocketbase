@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/tools/archive"
 	"github.com/pocketbase/pocketbase/tools/osutils"
 	"github.com/pocketbase/pocketbase/tools/security"
@@ -143,6 +144,12 @@ func (app *BaseApp) RestoreBackup(ctx context.Context, name string) error {
 			return fmt.Errorf("data.db file is missing or invalid: %w", err)
 		}
 
+		if e.App.Dialect().Name() == "postgres" {
+			if err := restoreSQLiteSnapshotToPostgres(e.App, extractedDB); err != nil {
+				return fmt.Errorf("failed to restore data.db snapshot to postgres: %w", err)
+			}
+		}
+
 		oldTempDataDir := filepath.Join(localTempDir, "old_pb_data_"+security.PseudorandomString(8))
 
 		replaceErr := e.App.RunInTransaction(func(txApp App) error {
@@ -189,6 +196,82 @@ func (app *BaseApp) RestoreBackup(ctx context.Context, name string) error {
 			}
 
 			return fmt.Errorf("failed to restart the app process: %w", err)
+		}
+
+		return nil
+	})
+}
+
+func restoreSQLiteSnapshotToPostgres(app App, sqlitePath string) error {
+	sqliteDB, err := DefaultDBConnect(sqlitePath)
+	if err != nil {
+		return err
+	}
+	defer sqliteDB.Close()
+
+	var tables []string
+	err = sqliteDB.NewQuery(`
+		SELECT name
+		FROM sqlite_master
+		WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+		ORDER BY name
+	`).Column(&tables)
+	if err != nil {
+		return err
+	}
+
+	sqliteDialect := &SqliteDialect{}
+	const batchSize = 500
+
+	return app.RunInTransaction(func(txApp App) error {
+		for _, table := range tables {
+			if !txApp.Dialect().HasTable(txApp.DB(), table) {
+				continue
+			}
+
+			if _, err := txApp.DB().Delete(table, nil).Execute(); err != nil {
+				return err
+			}
+
+			cols, err := sqliteDialect.TableColumns(sqliteDB, table)
+			if err != nil || len(cols) == 0 {
+				return err
+			}
+
+			offset := 0
+			for {
+				rows := []dbx.NullStringMap{}
+				err := sqliteDB.Select(cols...).
+					From(table).
+					Limit(batchSize).
+					Offset(int64(offset)).
+					All(&rows)
+				if err != nil {
+					return err
+				}
+				if len(rows) == 0 {
+					break
+				}
+
+				for _, row := range rows {
+					data := make(dbx.Params, len(cols))
+					for _, col := range cols {
+						if v, ok := row[col]; ok && v.Valid {
+							data[col] = v.String
+						} else {
+							data[col] = nil
+						}
+					}
+					if _, err := txApp.DB().Insert(table, data).Execute(); err != nil {
+						return err
+					}
+				}
+
+				offset += len(rows)
+				if len(rows) < batchSize {
+					break
+				}
+			}
 		}
 
 		return nil

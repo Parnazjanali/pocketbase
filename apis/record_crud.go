@@ -79,9 +79,13 @@ func recordsList(e *core.RequestEvent) error {
 
 	searchProvider := search.NewProvider(fieldsResolver).Query(query)
 
-	// use rowid when available to minimize the need of a covering index with the "id" field
+	// use rowid/ctid when available to minimize the need of a covering index with the "id" field
 	if !collection.IsView() {
-		searchProvider.CountCol("_rowid_")
+		if e.App.Dialect().Name() == "postgres" {
+			searchProvider.CountCol("ctid")
+		} else {
+			searchProvider.CountCol("_rowid_")
+		}
 	}
 
 	records := []*core.Record{}

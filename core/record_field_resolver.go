@@ -300,6 +300,12 @@ func preferGroupBy(info *dbx.QueryInfo, fullUnquotedGroupByCol string) bool {
 //	@request.body.someField:isset
 //	@collection.product.name
 func (r *RecordFieldResolver) Resolve(fieldName string) (*search.ResolverResult, error) {
+	if fieldName == "@rowid" && r.app != nil && r.app.Dialect().Name() == "postgres" {
+		return &search.ResolverResult{
+			Identifier: fmt.Sprintf("[[%s.ctid]]", r.baseCollection.Name),
+		}, nil
+	}
+
 	return parseAndRun(fieldName, r)
 }
 

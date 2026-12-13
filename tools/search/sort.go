@@ -31,6 +31,9 @@ func (s *SortField) BuildExpr(fieldResolver FieldResolver) (string, error) {
 
 	// special case for the builtin SQLite rowid column
 	if s.Name == rowidSortKey {
+		if result, err := fieldResolver.Resolve(rowidSortKey); err == nil && result.Identifier != "" {
+			return fmt.Sprintf("%s %s", result.Identifier, s.Direction), nil
+		}
 		return fmt.Sprintf("[[_rowid_]] %s", s.Direction), nil
 	}
 

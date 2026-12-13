@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -63,6 +64,7 @@ type DBConnectFunc func(dbPath string) (*dbx.DB, error)
 type BaseAppConfig struct {
 	DBConnect        DBConnectFunc
 	DataDir          string
+	DBURL            string
 	EncryptionEnv    string
 	QueryTimeout     time.Duration
 	DataMaxOpenConns int
@@ -88,6 +90,7 @@ type BaseApp struct {
 	nonconcurrentDB     dbx.Builder
 	auxConcurrentDB     dbx.Builder
 	auxNonconcurrentDB  dbx.Builder
+	dialect             Dialect
 
 	// app event hooks
 	onBootstrap      *hook.Hook[*BootstrapEvent]
@@ -1257,21 +1260,38 @@ func (app *BaseApp) OnBatchRequest() *hook.Hook[*BatchRequestEvent] {
 
 func (app *BaseApp) initDataDB() error {
 	dbPath := filepath.Join(app.DataDir(), dataDBFilename)
+	if app.config.DBURL != "" {
+		dbPath = app.config.DBURL
+	} else if rawCfg, err := os.ReadFile(filepath.Join(app.DataDir(), "db_config.json")); err == nil {
+		var cfg struct {
+			DBURL string `json:"dbURL"`
+		}
+		if json.Unmarshal(rawCfg, &cfg) == nil && cfg.DBURL != "" {
+			dbPath = cfg.DBURL
+		}
+	}
 
 	concurrentDB, err := app.config.DBConnect(dbPath)
 	if err != nil {
 		return err
 	}
-	concurrentDB.DB().SetMaxOpenConns(app.config.DataMaxOpenConns)
-	concurrentDB.DB().SetMaxIdleConns(app.config.DataMaxIdleConns)
+
+	if app.dialect == nil {
+		if concurrentDB.DriverName() == "pgx" {
+			app.dialect = &PostgresDialect{}
+		} else {
+			app.dialect = &SqliteDialect{}
+		}
+	}
+
+	app.dialect.ConfigureDB(concurrentDB, true, app.config.DataMaxOpenConns, app.config.DataMaxIdleConns)
 	concurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
 
 	nonconcurrentDB, err := app.config.DBConnect(dbPath)
 	if err != nil {
 		return err
 	}
-	nonconcurrentDB.DB().SetMaxOpenConns(1)
-	nonconcurrentDB.DB().SetMaxIdleConns(1)
+	app.dialect.ConfigureDB(nonconcurrentDB, false, app.config.DataMaxOpenConns, app.config.DataMaxIdleConns)
 	nonconcurrentDB.DB().SetConnMaxIdleTime(3 * time.Minute)
 
 	if app.IsDev() {
@@ -1287,8 +1307,19 @@ func (app *BaseApp) initDataDB() error {
 
 	app.concurrentDB = concurrentDB
 	app.nonconcurrentDB = nonconcurrentDB
+	if app.dialect == nil {
+		app.dialect = &SqliteDialect{}
+	}
 
 	return nil
+}
+
+// Dialect returns the active database Dialect (defaults to SqliteDialect).
+func (app *BaseApp) Dialect() Dialect {
+	if app.dialect == nil {
+		return &SqliteDialect{}
+	}
+	return app.dialect
 }
 
 var sqlLogReplacements = []struct {
@@ -1449,19 +1480,19 @@ func (app *BaseApp) registerBaseHooks() {
 	})
 
 	app.Cron().Add("__pbDBOptimize__", "0 0 * * *", func() {
-		_, execErr := app.NonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+		execErr := app.Dialect().Checkpoint(app.NonconcurrentDB())
 		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the main DB", slog.String("error", execErr.Error()))
+			app.Logger().Warn("Failed to run periodic checkpoint for the main DB", slog.String("error", execErr.Error()))
 		}
 
-		_, execErr = app.AuxNonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+		execErr = app.Dialect().Checkpoint(app.AuxNonconcurrentDB())
 		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA wal_checkpoint for the auxiliary DB", slog.String("error", execErr.Error()))
+			app.Logger().Warn("Failed to run periodic checkpoint for the auxiliary DB", slog.String("error", execErr.Error()))
 		}
 
-		_, execErr = app.NonconcurrentDB().NewQuery("PRAGMA optimize").Execute()
+		execErr = app.Dialect().Optimize(app.NonconcurrentDB())
 		if execErr != nil {
-			app.Logger().Warn("Failed to run periodic PRAGMA optimize", slog.String("error", execErr.Error()))
+			app.Logger().Warn("Failed to run periodic optimize", slog.String("error", execErr.Error()))
 		}
 	})
 

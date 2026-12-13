@@ -35,6 +35,7 @@ type PocketBase struct {
 
 	devFlag           bool
 	dataDirFlag       string
+	dbURLFlag         string
 	encryptionEnvFlag string
 	queryTimeout      int
 	hideStartBanner   bool
@@ -129,6 +130,7 @@ func NewWithConfig(config Config) *PocketBase {
 	pb.App = core.NewBaseApp(core.BaseAppConfig{
 		IsDev:            pb.devFlag,
 		DataDir:          pb.dataDirFlag,
+		DBURL:            pb.dbURLFlag,
 		EncryptionEnv:    pb.encryptionEnvFlag,
 		QueryTimeout:     time.Duration(pb.queryTimeout) * time.Second,
 		DataMaxOpenConns: config.DataMaxOpenConns,
@@ -168,6 +170,7 @@ func (pb *PocketBase) Start() error {
 	// register system commands
 	pb.RootCmd.AddCommand(cmd.NewSuperuserCommand(pb))
 	pb.RootCmd.AddCommand(cmd.NewServeCommand(pb, !pb.hideStartBanner))
+	pb.RootCmd.AddCommand(cmd.NewDBMigrateCommand(pb))
 
 	return pb.Execute()
 }
@@ -222,6 +225,13 @@ func (pb *PocketBase) eagerParseFlags(config *Config) error {
 		"dir",
 		config.DefaultDataDir,
 		"the PocketBase data directory",
+	)
+
+	pb.RootCmd.PersistentFlags().StringVar(
+		&pb.dbURLFlag,
+		"db-url",
+		"",
+		"the database connection URL (e.g. postgres://...); defaults to SQLite in the data directory",
 	)
 
 	pb.RootCmd.PersistentFlags().StringVar(

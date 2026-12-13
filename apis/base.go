@@ -33,6 +33,7 @@ func NewRouter(app core.App) (*router.Router[*core.RequestEvent], error) {
 	pbRouter.Bind(loadAuthToken())
 	pbRouter.Bind(superuserIPsWhitelist())
 	pbRouter.Bind(securityHeaders())
+	pbRouter.Bind(dbMigrationGuard())
 	pbRouter.Bind(BodyLimit(DefaultMaxBodySize))
 
 	// API routes

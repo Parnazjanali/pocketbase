@@ -12,6 +12,9 @@ import (
 // see https://github.com/pocketbase/pocketbase/issues/7689
 func init() {
 	core.SystemMigrations.Register(func(txApp core.App) error {
+		if txApp.Dialect().Name() != "sqlite" {
+			return nil
+		}
 		collections, err := txApp.FindAllCollections()
 		if err != nil {
 			return err

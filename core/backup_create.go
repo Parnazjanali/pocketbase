@@ -207,7 +207,11 @@ func createZip(be *BackupEvent, tempZipPath string) error {
 	dataStartTime := time.Now()
 	tempDataDBPath := filepath.Join(localTempDir, dataDBFilename)
 
-	_, err = be.App.ConcurrentDB().NewQuery("VACUUM INTO {:path}").Bind(dbx.Params{"path": tempDataDBPath}).Execute()
+	if be.App.Dialect().Name() == "postgres" {
+		err = exportPostgresToSQLiteSnapshot(be.App, tempDataDBPath)
+	} else {
+		_, err = be.App.ConcurrentDB().NewQuery("VACUUM INTO {:path}").Bind(dbx.Params{"path": tempDataDBPath}).Execute()
+	}
 	if err != nil {
 		return err
 	}
@@ -278,8 +282,8 @@ func createZip(be *BackupEvent, tempZipPath string) error {
 	// previous VACUUM INTO are transferred and don't accumulate
 	// (errors are ignore because some drivers may not support the wal_checkpoint pragma)
 	// ---------------------------------------------------------------
-	_, _ = be.App.NonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
-	_, _ = be.App.AuxNonconcurrentDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
+	_ = be.App.Dialect().Checkpoint(be.App.NonconcurrentDB())
+	_ = be.App.Dialect().Checkpoint(be.App.AuxNonconcurrentDB())
 
 	// copy the rest of the pb_data
 	// ---------------------------------------------------------------
@@ -434,4 +438,90 @@ func (z *zipWriter) copyDirToZip(fsys fs.FS, excludedPrefixes *store.Store[strin
 
 		return err
 	})
+}
+
+func exportPostgresToSQLiteSnapshot(app App, sqlitePath string) error {
+	sqliteDB, err := DefaultDBConnect(sqlitePath)
+	if err != nil {
+		return err
+	}
+	defer sqliteDB.Close()
+
+	var tables []string
+	err = app.ConcurrentDB().NewQuery(`
+		SELECT table_name
+		FROM information_schema.tables
+		WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'
+		ORDER BY table_name
+	`).Column(&tables)
+	if err != nil {
+		return err
+	}
+
+	const batchSize = 500
+	for _, table := range tables {
+		info, err := app.Dialect().TableInfo(app.ConcurrentDB(), table)
+		if err != nil {
+			return err
+		}
+
+		colDefs := make([]string, 0, len(info))
+		cols := make([]string, 0, len(info))
+		for _, col := range info {
+			cols = append(cols, col.Name)
+			def := fmt.Sprintf("[[%s]] TEXT", col.Name)
+			if col.PK > 0 {
+				def += " PRIMARY KEY"
+			}
+			colDefs = append(colDefs, def)
+		}
+
+		createSQL := fmt.Sprintf("CREATE TABLE IF NOT EXISTS [[%s]] (%s)", table, strings.Join(colDefs, ", "))
+		if _, err := sqliteDB.NewQuery(createSQL).Execute(); err != nil {
+			return err
+		}
+
+		offset := 0
+		for {
+			rows := []dbx.NullStringMap{}
+			err := app.ConcurrentDB().Select(cols...).
+				From(table).
+				Limit(batchSize).
+				Offset(int64(offset)).
+				All(&rows)
+			if err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				break
+			}
+
+			err = sqliteDB.Transactional(func(tx *dbx.Tx) error {
+				for _, row := range rows {
+					data := make(dbx.Params, len(cols))
+					for _, col := range cols {
+						if v, ok := row[col]; ok && v.Valid {
+							data[col] = v.String
+						} else {
+							data[col] = nil
+						}
+					}
+					if _, err := tx.Insert(table, data).Execute(); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+
+			offset += len(rows)
+			if len(rows) < batchSize {
+				break
+			}
+		}
+	}
+
+	return nil
 }

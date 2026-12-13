@@ -102,6 +102,11 @@ window.app.store = store({
                 icon: "ri-time-line",
                 label: "Crons",
             },
+            {
+                href: "#/settings/database",
+                icon: "ri-database-2-line",
+                label: "Database",
+            },
         ],
         Sync: [
             {
